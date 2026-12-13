@@ -11,13 +11,13 @@ TEMPLATE_DIR = os.path.join(BASE_DIR, "templates")
 
 app = Flask(__name__, template_folder=TEMPLATE_DIR)
 
+# --- Environment ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 LENGTH_BUTTONS = [3, 4, 5, 6, 7, 8]
 
-# Only proxies that actually work as of 2025-2026.
 PROXY_SERVICES = [
     "https://api.allorigins.win/raw?url=",
     "https://corsproxy.io/?",
@@ -37,14 +37,17 @@ HEADERS = {
     )
 }
 
-# --- Simple in-process cache (60s TTL) so Vercel invocations are fast ---
+# --- Cache ---
 _cache_lock = threading.Lock()
 _cache = {"data": None, "error": None, "ts": 0}
 CACHE_TTL = 60
 
 
+# ============================================================
+# Scraping
+# ============================================================
+
 def fetch_url(url):
-    """Fetch URL directly, then fall back to proxies. Fail fast."""
     try:
         r = requests.get(url, headers=HEADERS, timeout=4)
         if r.status_code == 200 and r.text:
@@ -77,15 +80,11 @@ def validate_word(text, min_length, max_length):
 def extract_words(html, min_length=3, max_length=8):
     soup = BeautifulSoup(html, "html.parser")
     words = set()
-
-    # Look at list items, paragraphs, bold/strong, table cells, code blocks.
     for tag in soup.find_all(["li", "p", "b", "strong", "td", "code"]):
-        # Split on whitespace so "ANSWER: HELLO" yields "HELLO".
         for chunk in tag.get_text().split():
             cleaned = chunk.strip(".,:;!?\"'()[]{}<>")
             if validate_word(cleaned, min_length, max_length):
                 words.add(cleaned)
-
     return list(words)
 
 
@@ -104,8 +103,7 @@ def get_grouped_words(min_length=3, max_length=8, use_cache=True):
         if use_cache and _cache["data"] is not None and (now - _cache["ts"]) < CACHE_TTL:
             return _cache["data"], _cache["error"]
 
-    errors = []
-    all_words = []
+    errors, all_words = [], []
     for url in TARGET_URLS:
         try:
             html = fetch_url(url)
@@ -116,8 +114,7 @@ def get_grouped_words(min_length=3, max_length=8, use_cache=True):
         except Exception as e:
             errors.append(f"error {url}: {e}")
 
-    unique_words = list(set(all_words))
-    grouped = group_words_by_length(unique_words)
+    grouped = group_words_by_length(list(set(all_words)))
     error_msg = " | ".join(errors) if (errors and not grouped) else None
 
     with _cache_lock:
@@ -128,8 +125,11 @@ def get_grouped_words(min_length=3, max_length=8, use_cache=True):
     return grouped, error_msg
 
 
+# ============================================================
+# Telegram HTML helpers
+# ============================================================
+
 def esc(text):
-    """Escape HTML for Telegram parse_mode=HTML."""
     return (
         str(text)
         .replace("&", "&amp;")
@@ -138,12 +138,38 @@ def esc(text):
     )
 
 
+def _render_word_grid(words, per_line=3):
+    if not words:
+        return "<i>—</i>"
+    lines = []
+    for i in range(0, len(words), per_line):
+        row = words[i:i + per_line]
+        # pad each word to 8 chars for column alignment in <code>
+        padded = [f"<code>{esc(w):<8}</code>" for w in row]
+        lines.append("  ".join(padded).rstrip())
+    return "\n".join(lines)
+
+
+# ============================================================
+# Message formatting
+# ============================================================
+
 def format_words_for_telegram(grouped_words, filter_len=None):
     if not grouped_words:
-        return "⚠️ စကားလုံးများ မတွေ့ရှိပါ သို့မဟုတ် ယာယီ ရယူ၍ မရနိုင်ပါ။"
+        return (
+            "╭──────────────────────────╮\n"
+            "│  ⚠️  <b>NO WORDS FOUND</b>        │\n"
+            "╰──────────────────────────╯\n\n"
+            "<i>Sources are temporarily unavailable. Try again in a moment.</i>"
+        )
 
     if filter_len is not None and filter_len not in grouped_words:
-        return f"🔍 <b>{filter_len} Letters</b> အတွက် စကားလုံး မတွေ့ရှိသေးပါ။"
+        return (
+            "╭──────────────────────────╮\n"
+            f"│  🔍  <b>NO {filter_len}-LETTER WORDS</b>    │\n"
+            "╰──────────────────────────╯\n\n"
+            "<i>Try another length or tap</i> <b>All</b>."
+        )
 
     lengths = (
         [filter_len]
@@ -151,27 +177,106 @@ def format_words_for_telegram(grouped_words, filter_len=None):
         else sorted(grouped_words.keys())
     )
 
-    lines = ["✨ <b>BINANCE WORD OF THE DAY</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    total = sum(len(grouped_words[l]) for l in lengths)
+
+    lines = [
+        "╭──────────────────────────╮",
+        "│  ✨  <b>WORD OF THE DAY</b>       │",
+        "│  <i>Binance · Today</i>          │",
+        "╰──────────────────────────╯",
+        "",
+    ]
 
     for length in lengths:
         words = grouped_words[length]
-        words_formatted = "  •  ".join(f"<code>{esc(w)}</code>" for w in words)
-        lines.append(f"🔤 <b>{length} Letters</b> ({len(words)} words)")
-        lines.append(f"└ {words_formatted}\n")
+        lines.append(f"<b>🔤  {length} LETTERS</b>  <code>·  {len(words)}</code>")
+        lines.append("┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄")
+        per_line = 2 if length >= 7 else 3
+        lines.append(_render_word_grid(words, per_line=per_line))
+        lines.append("")
 
-    lines.append("💡 <i>အောက်ပါ Button များ သို့မဟုတ် 3–8 ဂဏန်းနှိပ်ရွေးပါ</i>")
-    return "\n".join(lines).strip()
+    lines.append("┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄")
+    lines.append(f"💡 <i>{total} word(s) shown · tap a button below</i>")
+
+    return "\n".join(lines)
 
 
-def build_length_keyboard():
+def format_welcome():
+    return (
+        "╭──────────────────────────╮\n"
+        "│  👋  <b>WELCOME</b>               │\n"
+        "│  <i>Binance Word of the Day</i>  │\n"
+        "╰──────────────────────────╯\n\n"
+        "<b>How to use</b>\n"
+        "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n"
+        "• Tap a <b>Length</b> button below\n"
+        "• Or send a number <code>3</code>–<code>8</code>\n"
+        "• Send <code>/words</code> for all lengths\n\n"
+        "<i>Words refresh every 60 seconds.</i>"
+    )
+
+
+def format_status():
+    data = _cache["data"] or {}
+    keys = ", ".join(str(k) for k in sorted(data.keys())) or "—"
+    age = int(time.time() - _cache["ts"]) if _cache["ts"] else 0
+    return (
+        "╭──────────────────────────╮\n"
+        "│  ⚙️  <b>STATUS</b>                │\n"
+        "╰──────────────────────────╯\n\n"
+        f"• Token: <b>{'set' if BOT_TOKEN else 'missing'}</b>\n"
+        f"• Cache keys: <code>{esc(keys)}</code>\n"
+        f"• Cache age: <b>{age}s</b> / {CACHE_TTL}s\n"
+        f"• Total words: <b>{sum(len(v) for v in data.values())}</b>"
+    )
+
+
+# ============================================================
+# Keyboards
+# ============================================================
+
+def build_length_keyboard(selected=None):
+    def label(n):
+        mark = "◉" if selected == n else "○"
+        return f"{mark} Length {n}"
+
+    all_label = "◉ All (3–8)" if selected == "all" else "▸ All (3–8)"
+
     return {
         "inline_keyboard": [
-            [{"text": f"{n} Letters", "callback_data": f"len:{n}"} for n in LENGTH_BUTTONS[:3]],
-            [{"text": f"{n} Letters", "callback_data": f"len:{n}"} for n in LENGTH_BUTTONS[3:]],
-            [{"text": "All (3-8)", "callback_data": "len:all"}],
+            [
+                {"text": label(3), "callback_data": "len:3"},
+                {"text": label(4), "callback_data": "len:4"},
+                {"text": label(5), "callback_data": "len:5"},
+            ],
+            [
+                {"text": label(6), "callback_data": "len:6"},
+                {"text": label(7), "callback_data": "len:7"},
+                {"text": label(8), "callback_data": "len:8"},
+            ],
+            [
+                {"text": all_label, "callback_data": "len:all"},
+            ],
+            [
+                {
+                    "text": "📤 Share",
+                    "url": "https://t.me/share/url?url=https://t.me/BinanceWordsbot&text=Binance+Word+of+the+Day",
+                },
+            ],
         ]
     }
 
+
+def build_refresh_keyboard(selected=None):
+    """Same as length keyboard but with a Refresh shortcut."""
+    kb = build_length_keyboard(selected=selected)
+    kb["inline_keyboard"].insert(0, [{"text": "🔄 Refresh", "callback_data": "refresh"}])
+    return kb
+
+
+# ============================================================
+# Telegram transport
+# ============================================================
 
 def _log_response(label, r):
     try:
@@ -210,7 +315,7 @@ def send_telegram_message(chat_id, text, reply_markup=None):
         r = requests.post(f"{TELEGRAM_API}/sendMessage", json=payload, timeout=10)
         _log_response("sendMessage", r)
         if r.status_code != 200:
-            # Fallback: try plain text so the user at least sees something.
+            # Plain-text fallback so the user always sees something.
             fallback = {
                 "chat_id": chat_id,
                 "text": re.sub(r"<[^>]+>", "", text),
@@ -223,6 +328,36 @@ def send_telegram_message(chat_id, text, reply_markup=None):
     except Exception as e:
         print(f"sendMessage exception: {e}")
 
+
+def edit_telegram_message(chat_id, message_id, text, reply_markup=None):
+    """Edit an existing message so tapping buttons feels instant (no new bubble)."""
+    if not BOT_TOKEN:
+        return
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    try:
+        r = requests.post(f"{TELEGRAM_API}/editMessageText", json=payload, timeout=10)
+        _log_response("editMessageText", r)
+        # If content is unchanged Telegram returns 400 — ignore, it's benign.
+        if r.status_code == 400 and "message is not modified" in r.text:
+            return
+        if r.status_code != 200:
+            # Fallback: send a new message instead.
+            send_telegram_message(chat_id, text, reply_markup=reply_markup)
+    except Exception as e:
+        print(f"editMessageText exception: {e}")
+
+
+# ============================================================
+# Routes
+# ============================================================
 
 @app.route("/")
 def index():
@@ -237,12 +372,12 @@ def health():
         "bot_token_set": bool(BOT_TOKEN),
         "webhook_secret_set": bool(WEBHOOK_SECRET),
         "cached_groups": list((_cache["data"] or {}).keys()),
+        "cache_age": int(time.time() - _cache["ts"]) if _cache["ts"] else None,
     })
 
 
 @app.route("/webhook", methods=["GET", "POST"])
 def telegram_webhook():
-    # Optional secret header check (set WEBHOOK_SECRET + pass via setWebhook secret_token)
     if WEBHOOK_SECRET:
         if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
             print("Webhook rejected: bad secret")
@@ -251,66 +386,103 @@ def telegram_webhook():
     update = request.get_json(silent=True) or {}
     print("Update received:", str(update)[:300])
 
+    # ----------------------------------------------------------
     # 1. Inline keyboard taps
+    # ----------------------------------------------------------
     callback_query = update.get("callback_query")
     if callback_query:
         query_id = callback_query.get("id")
         data = callback_query.get("data", "")
         msg = callback_query.get("message") or {}
         chat_id = (msg.get("chat") or {}).get("id")
+        message_id = msg.get("message_id")
 
         answer_callback_query(query_id)
 
-        if chat_id and data.startswith("len:"):
+        if not (chat_id and message_id):
+            return jsonify({"ok": True})
+
+        if data == "refresh":
+            with _cache_lock:
+                _cache["ts"] = 0
+            grouped_words, _ = get_grouped_words(3, 8)
+            reply = format_words_for_telegram(grouped_words)
+            edit_telegram_message(
+                chat_id, message_id, reply,
+                reply_markup=build_refresh_keyboard(selected="all"),
+            )
+            return jsonify({"ok": True})
+
+        if data.startswith("len:"):
             choice = data.split(":", 1)[1]
             grouped_words, error = get_grouped_words(3, 8)
 
             if choice == "all":
-                reply = error if error and not grouped_words else format_words_for_telegram(grouped_words)
+                reply = error if (error and not grouped_words) else format_words_for_telegram(grouped_words)
+                selected = "all"
             elif choice.isdigit():
-                reply = error if error and not grouped_words else format_words_for_telegram(grouped_words, int(choice))
+                reply = error if (error and not grouped_words) else format_words_for_telegram(grouped_words, int(choice))
+                selected = int(choice)
             else:
-                reply = "ရွေးချယ်မှု မမှန်ကန်ပါ။"
+                reply = "⚠️ <i>Invalid selection.</i>"
+                selected = None
 
-            send_telegram_message(chat_id, reply, reply_markup=build_length_keyboard())
+            edit_telegram_message(
+                chat_id, message_id, reply,
+                reply_markup=build_refresh_keyboard(selected=selected),
+            )
+            return jsonify({"ok": True})
 
         return jsonify({"ok": True})
 
+    # ----------------------------------------------------------
     # 2. Text messages
+    # ----------------------------------------------------------
     message = update.get("message") or update.get("edited_message")
     if not message:
         return jsonify({"ok": True})
 
     chat_id = message["chat"]["id"]
     text = (message.get("text") or "").strip()
-    keyboard = build_length_keyboard()
 
     if text in ("/start", "/help"):
         send_telegram_message(
-            chat_id,
-            "မင်္ဂလာပါ! အောက်ပါ Button မှ အရှည်ရွေးပါ၊ /words ပို့ပါ၊ သို့မဟုတ် 3–8 ဂဏန်းပို့ပါ။",
-            reply_markup=keyboard,
+            chat_id, format_welcome(),
+            reply_markup=build_refresh_keyboard(),
         )
+
     elif text == "/words":
         grouped_words, error = get_grouped_words(3, 8)
         reply = error if (error and not grouped_words) else format_words_for_telegram(grouped_words)
-        send_telegram_message(chat_id, reply, reply_markup=keyboard)
+        send_telegram_message(
+            chat_id, reply,
+            reply_markup=build_refresh_keyboard(selected="all"),
+        )
+
     elif text == "/status":
         send_telegram_message(
-            chat_id,
-            f"<b>Status</b>\nToken set: {bool(BOT_TOKEN)}\nCache keys: {list((_cache['data'] or {}).keys())}",
-            reply_markup=keyboard,
+            chat_id, format_status(),
+            reply_markup=build_refresh_keyboard(),
         )
-    elif text.isdigit():
+
+    elif text.isdigit() and 3 <= int(text) <= 8:
         target_len = int(text)
         grouped_words, error = get_grouped_words(3, 8)
         reply = error if (error and not grouped_words) else format_words_for_telegram(grouped_words, target_len)
-        send_telegram_message(chat_id, reply, reply_markup=keyboard)
+        send_telegram_message(
+            chat_id, reply,
+            reply_markup=build_refresh_keyboard(selected=target_len),
+        )
+
     else:
         send_telegram_message(
             chat_id,
-            "Button နှိပ်ပါ၊ /words ပို့ပါ၊ သို့မဟုတ် 3 မှ 8 အတွင်း ဂဏန်းတစ်ခု ပို့ပါ။",
-            reply_markup=keyboard,
+            "╭──────────────────────────╮\n"
+            "│  ❓  <b>UNKNOWN COMMAND</b>       │\n"
+            "╰──────────────────────────╯\n\n"
+            "Tap a <b>Length</b> button below, send a number "
+            "<code>3</code>–<code>8</code>, or use <code>/words</code>.",
+            reply_markup=build_refresh_keyboard(),
         )
 
     return jsonify({"ok": True})
