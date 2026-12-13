@@ -5,13 +5,13 @@ import threading
 import requests
 from bs4 import BeautifulSoup
 from flask import Flask, render_template, request, jsonify
+from init_data_py import validate_by_hash, errors
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE_DIR = os.path.join(BASE_DIR, "templates")
 
 app = Flask(__name__, template_folder=TEMPLATE_DIR)
 
-# --- Environment ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -37,14 +37,13 @@ HEADERS = {
     )
 }
 
-# --- Cache ---
 _cache_lock = threading.Lock()
 _cache = {"data": None, "error": None, "ts": 0}
 CACHE_TTL = 60
 
 
 # ============================================================
-# Scraping
+# Scraping (unchanged)
 # ============================================================
 
 def fetch_url(url):
@@ -65,7 +64,6 @@ def fetch_url(url):
             print(f"Proxy {proxy} -> {r.status_code}")
         except Exception as e:
             print(f"Proxy {proxy} failed: {e}")
-
     return None
 
 
@@ -103,39 +101,33 @@ def get_grouped_words(min_length=3, max_length=8, use_cache=True):
         if use_cache and _cache["data"] is not None and (now - _cache["ts"]) < CACHE_TTL:
             return _cache["data"], _cache["error"]
 
-    errors, all_words = [], []
+    errors_list, all_words = [], []
     for url in TARGET_URLS:
         try:
             html = fetch_url(url)
             if html:
                 all_words.extend(extract_words(html, min_length, max_length))
             else:
-                errors.append(f"fetch failed: {url}")
+                errors_list.append(f"fetch failed: {url}")
         except Exception as e:
-            errors.append(f"error {url}: {e}")
+            errors_list.append(f"error {url}: {e}")
 
     grouped = group_words_by_length(list(set(all_words)))
-    error_msg = " | ".join(errors) if (errors and not grouped) else None
+    error_msg = " | ".join(errors_list) if (errors_list and not grouped) else None
 
     with _cache_lock:
         _cache["data"] = grouped
         _cache["error"] = error_msg
         _cache["ts"] = now
-
     return grouped, error_msg
 
 
 # ============================================================
-# Telegram HTML helpers
+# HTML formatting (unchanged)
 # ============================================================
 
 def esc(text):
-    return (
-        str(text)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _render_word_grid(words, per_line=3):
@@ -144,15 +136,10 @@ def _render_word_grid(words, per_line=3):
     lines = []
     for i in range(0, len(words), per_line):
         row = words[i:i + per_line]
-        # pad each word to 8 chars for column alignment in <code>
         padded = [f"<code>{esc(w):<8}</code>" for w in row]
         lines.append("  ".join(padded).rstrip())
     return "\n".join(lines)
 
-
-# ============================================================
-# Message formatting
-# ============================================================
 
 def format_words_for_telegram(grouped_words, filter_len=None):
     if not grouped_words:
@@ -160,9 +147,8 @@ def format_words_for_telegram(grouped_words, filter_len=None):
             "╭──────────────────────────╮\n"
             "│  ⚠️  <b>NO WORDS FOUND</b>        │\n"
             "╰──────────────────────────╯\n\n"
-            "<i>Sources are temporarily unavailable. Try again in a moment.</i>"
+            "<i>Sources are temporarily unavailable.</i>"
         )
-
     if filter_len is not None and filter_len not in grouped_words:
         return (
             "╭──────────────────────────╮\n"
@@ -170,15 +156,12 @@ def format_words_for_telegram(grouped_words, filter_len=None):
             "╰──────────────────────────╯\n\n"
             "<i>Try another length or tap</i> <b>All</b>."
         )
-
     lengths = (
         [filter_len]
         if (filter_len is not None and filter_len in grouped_words)
         else sorted(grouped_words.keys())
     )
-
     total = sum(len(grouped_words[l]) for l in lengths)
-
     lines = [
         "╭──────────────────────────╮",
         "│  ✨  <b>WORD OF THE DAY</b>       │",
@@ -186,7 +169,6 @@ def format_words_for_telegram(grouped_words, filter_len=None):
         "╰──────────────────────────╯",
         "",
     ]
-
     for length in lengths:
         words = grouped_words[length]
         lines.append(f"<b>🔤  {length} LETTERS</b>  <code>·  {len(words)}</code>")
@@ -194,10 +176,8 @@ def format_words_for_telegram(grouped_words, filter_len=None):
         per_line = 2 if length >= 7 else 3
         lines.append(_render_word_grid(words, per_line=per_line))
         lines.append("")
-
     lines.append("┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄")
     lines.append(f"💡 <i>{total} word(s) shown · tap a button below</i>")
-
     return "\n".join(lines)
 
 
@@ -211,7 +191,8 @@ def format_welcome():
         "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n"
         "• Tap a <b>Length</b> button below\n"
         "• Or send a number <code>3</code>–<code>8</code>\n"
-        "• Send <code>/words</code> for all lengths\n\n"
+        "• Send <code>/words</code> for all lengths\n"
+        "• Tap <b>🚀 Mini App</b> to open the full view\n\n"
         "<i>Words refresh every 60 seconds.</i>"
     )
 
@@ -244,32 +225,26 @@ def build_length_keyboard(selected=None):
 
     return {
         "inline_keyboard": [
-            [
-                {"text": label(3), "callback_data": "len:3"},
-                {"text": label(4), "callback_data": "len:4"},
-                {"text": label(5), "callback_data": "len:5"},
-            ],
-            [
-                {"text": label(6), "callback_data": "len:6"},
-                {"text": label(7), "callback_data": "len:7"},
-                {"text": label(8), "callback_data": "len:8"},
-            ],
-            [
-                {"text": all_label, "callback_data": "len:all"},
-            ],
-            [
-                {
-                    "text": "📤 Share",
-                    "url": "https://t.me/share/url?url=https://t.me/BinanceWordsbot&text=Binance+Word+of+the+Day",
-                },
-            ],
+            [{"text": label(3), "callback_data": "len:3"},
+             {"text": label(4), "callback_data": "len:4"},
+             {"text": label(5), "callback_data": "len:5"}],
+            [{"text": label(6), "callback_data": "len:6"},
+             {"text": label(7), "callback_data": "len:7"},
+             {"text": label(8), "callback_data": "len:8"}],
+            [{"text": all_label, "callback_data": "len:all"}],
+            [{"text": "📤 Share",
+              "url": "https://t.me/share/url?url=https://t.me/BinanceWordsbot&text=Binance+Word+of+the+Day"}],
         ]
     }
 
 
-def build_refresh_keyboard(selected=None):
-    """Same as length keyboard but with a Refresh shortcut."""
+def build_refresh_keyboard(selected=None, miniapp_url=None):
     kb = build_length_keyboard(selected=selected)
+    # Insert Mini App button at top if URL available
+    if miniapp_url:
+        kb["inline_keyboard"].insert(0, [
+            {"text": "🚀 Open Mini App", "web_app": {"url": miniapp_url}}
+        ])
     kb["inline_keyboard"].insert(0, [{"text": "🔄 Refresh", "callback_data": "refresh"}])
     return kb
 
@@ -315,7 +290,6 @@ def send_telegram_message(chat_id, text, reply_markup=None):
         r = requests.post(f"{TELEGRAM_API}/sendMessage", json=payload, timeout=10)
         _log_response("sendMessage", r)
         if r.status_code != 200:
-            # Plain-text fallback so the user always sees something.
             fallback = {
                 "chat_id": chat_id,
                 "text": re.sub(r"<[^>]+>", "", text),
@@ -330,7 +304,6 @@ def send_telegram_message(chat_id, text, reply_markup=None):
 
 
 def edit_telegram_message(chat_id, message_id, text, reply_markup=None):
-    """Edit an existing message so tapping buttons feels instant (no new bubble)."""
     if not BOT_TOKEN:
         return
     payload = {
@@ -345,18 +318,52 @@ def edit_telegram_message(chat_id, message_id, text, reply_markup=None):
     try:
         r = requests.post(f"{TELEGRAM_API}/editMessageText", json=payload, timeout=10)
         _log_response("editMessageText", r)
-        # If content is unchanged Telegram returns 400 — ignore, it's benign.
         if r.status_code == 400 and "message is not modified" in r.text:
             return
         if r.status_code != 200:
-            # Fallback: send a new message instead.
             send_telegram_message(chat_id, text, reply_markup=reply_markup)
     except Exception as e:
         print(f"editMessageText exception: {e}")
 
 
 # ============================================================
-# Routes
+# Mini App Routes
+# ============================================================
+
+@app.route("/miniapp")
+def miniapp_page():
+    """Serve the Mini App HTML page."""
+    return render_template("miniapp.html")
+
+
+@app.route("/miniapp/data", methods=["POST"])
+def miniapp_data():
+    """Validate initData and return word data for the Mini App."""
+    payload = request.get_json(silent=True) or {}
+    init_data = payload.get("initData", "")
+
+    if not init_data:
+        return jsonify({"error": "Missing initData"}), 400
+
+    try:
+        # Validate with bot token; expires after 1 hour
+        parsed = validate_by_hash(init_data, BOT_TOKEN, expires_in=3600)
+        user_id = parsed.user.id if parsed.user else None
+        print(f"Mini App validated for user: {user_id}")
+    except errors.ExpiredError:
+        return jsonify({"error": "Session expired. Please reopen the app."}), 401
+    except errors.InvalidInitDataError:
+        return jsonify({"error": "Invalid authentication."}), 401
+    except Exception as e:
+        print(f"Mini App validation error: {e}")
+        return jsonify({"error": "Validation failed."}), 401
+
+    grouped_words, _ = get_grouped_words(3, 8)
+    return jsonify({"words": grouped_words, "user_id": user_id})
+
+
+# ============================================================
+# Flask routes (webhook, health, index)
 # ============================================================
 
 @app.route("/")
@@ -386,9 +393,10 @@ def telegram_webhook():
     update = request.get_json(silent=True) or {}
     print("Update received:", str(update)[:300])
 
-    # ----------------------------------------------------------
+    # Build Mini App URL dynamically from request host
+    miniapp_url = f"https://{request.host}/miniapp"
+
     # 1. Inline keyboard taps
-    # ----------------------------------------------------------
     callback_query = update.get("callback_query")
     if callback_query:
         query_id = callback_query.get("id")
@@ -409,7 +417,7 @@ def telegram_webhook():
             reply = format_words_for_telegram(grouped_words)
             edit_telegram_message(
                 chat_id, message_id, reply,
-                reply_markup=build_refresh_keyboard(selected="all"),
+                reply_markup=build_refresh_keyboard(selected="all", miniapp_url=miniapp_url),
             )
             return jsonify({"ok": True})
 
@@ -429,15 +437,13 @@ def telegram_webhook():
 
             edit_telegram_message(
                 chat_id, message_id, reply,
-                reply_markup=build_refresh_keyboard(selected=selected),
+                reply_markup=build_refresh_keyboard(selected=selected, miniapp_url=miniapp_url),
             )
             return jsonify({"ok": True})
 
         return jsonify({"ok": True})
 
-    # ----------------------------------------------------------
     # 2. Text messages
-    # ----------------------------------------------------------
     message = update.get("message") or update.get("edited_message")
     if not message:
         return jsonify({"ok": True})
@@ -448,32 +454,28 @@ def telegram_webhook():
     if text in ("/start", "/help"):
         send_telegram_message(
             chat_id, format_welcome(),
-            reply_markup=build_refresh_keyboard(),
+            reply_markup=build_refresh_keyboard(miniapp_url=miniapp_url),
         )
-
     elif text == "/words":
         grouped_words, error = get_grouped_words(3, 8)
         reply = error if (error and not grouped_words) else format_words_for_telegram(grouped_words)
         send_telegram_message(
             chat_id, reply,
-            reply_markup=build_refresh_keyboard(selected="all"),
+            reply_markup=build_refresh_keyboard(selected="all", miniapp_url=miniapp_url),
         )
-
     elif text == "/status":
         send_telegram_message(
             chat_id, format_status(),
-            reply_markup=build_refresh_keyboard(),
+            reply_markup=build_refresh_keyboard(miniapp_url=miniapp_url),
         )
-
     elif text.isdigit() and 3 <= int(text) <= 8:
         target_len = int(text)
         grouped_words, error = get_grouped_words(3, 8)
         reply = error if (error and not grouped_words) else format_words_for_telegram(grouped_words, target_len)
         send_telegram_message(
             chat_id, reply,
-            reply_markup=build_refresh_keyboard(selected=target_len),
+            reply_markup=build_refresh_keyboard(selected=target_len, miniapp_url=miniapp_url),
         )
-
     else:
         send_telegram_message(
             chat_id,
@@ -482,9 +484,8 @@ def telegram_webhook():
             "╰──────────────────────────╯\n\n"
             "Tap a <b>Length</b> button below, send a number "
             "<code>3</code>–<code>8</code>, or use <code>/words</code>.",
-            reply_markup=build_refresh_keyboard(),
+            reply_markup=build_refresh_keyboard(miniapp_url=miniapp_url),
         )
-
     return jsonify({"ok": True})
 
 
