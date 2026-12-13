@@ -200,7 +200,7 @@ def index():
     return render_template("index.html", grouped_words=grouped_words, error=error)
 
 
-@app.route("/webhook", methods=["POST"])
+@app.route("/webhook", methods=["GET","POST"])
 def telegram_webhook():
     update = request.get_json(silent=True) or {}
 
